@@ -1,4 +1,4 @@
-import ast
+﻿import ast
 import inspect
 import os
 import platform
@@ -15,12 +15,19 @@ from prompt_template import react_system_prompt_template
 
 
 class ReActAgent:
-    def __init__(self, tools: List[Callable], model: str, project_directory: str):
+    def __init__(
+        self,
+        tools: List[Callable],
+        model: str | None,
+        project_directory: str,
+        base_url: str | None = None,
+    ):
         self.tools = {func.__name__: func for func in tools}
-        self.model = model
+        self.model = model or ReActAgent.get_model_name()
         self.project_directory = project_directory
+        self.base_url = base_url or ReActAgent.get_base_url()
         self.client = OpenAI(
-            base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+            base_url=self.base_url,
             api_key=ReActAgent.get_api_key(),
         )
 
@@ -51,15 +58,15 @@ class ReActAgent:
             action_match = re.search(r"<action>(.*?)</action>", content, re.DOTALL)
             if not action_match:
                 fix_msg = (
-                    "你刚才输出格式不符合要求。请严格只输出两个标签之一："
-                    "1) <thought>...</thought> + <action>...</action>；"
-                    "2) <thought>...</thought> + <final_answer>...</final_answer>。"
-                    "不要输出其它文本。"
+                    "Your output format is invalid. Use one of:\n"
+                    "1) <thought>...</thought> + <action>...</action>\n"
+                    "2) <thought>...</thought> + <final_answer>...</final_answer>\n"
+                    "Do not output other text."
                 )
                 messages.append({"role": "system", "content": fix_msg})
                 format_error_count += 1
                 if format_error_count >= 3:
-                    return "模型连续 3 次未按格式输出，任务中止。"
+                    return "Model output format failed 3 times. Task aborted."
                 continue
 
             action = action_match.group(1).strip()
@@ -70,36 +77,36 @@ class ReActAgent:
                 repeat = 0
                 last_action = action
             if repeat >= 2:
-                return "检测到重复 action（疑似循环），任务已中止。"
+                return "Detected repeated action (possible loop). Task aborted."
 
             try:
                 tool_name, args, kwargs = self.parse_action(action)
             except Exception as e:
                 tool_error_count += 1
                 observation = (
-                    f"工具调用解析错误：{e}\n"
-                    "请输出完整且可执行的函数调用，例如：\n"
+                    f"Tool call parse error: {e}\n"
+                    "Please output a valid callable expression, e.g.:\n"
                     '1) write_to_file("index.html", "<!DOCTYPE html>...")\n'
                     '2) write_files({"index.html": "...", "style.css": "..."})'
                 )
                 print(f"\n\n[Observation] {observation}")
                 messages.append({"role": "assistant", "content": f"<observation>{observation}</observation>"})
                 if tool_error_count >= 5:
-                    return "工具调用解析连续失败 5 次，任务中止。"
+                    return "Tool call parse failed 5 times. Task aborted."
                 continue
 
             printable_args = [repr(a)[:120] for a in args]
             printable_kwargs = [f"{k}={repr(v)[:120]}" for k, v in kwargs.items()]
             print(f"\n\n[Action] {tool_name}({', '.join(printable_args + printable_kwargs)})")
 
-            should_continue = input("\n\n是否继续？（Y/N）") if tool_name == "run_terminal_command" else "y"
+            should_continue = input("\n\nContinue? (Y/N) ") if tool_name == "run_terminal_command" else "y"
             if should_continue.lower() != "y":
-                print("\n\n操作已取消。")
-                return "操作被用户取消。"
+                print("\n\nOperation canceled.")
+                return "Operation canceled by user."
 
             try:
                 if tool_name not in self.tools:
-                    raise KeyError(f"不存在的工具：{tool_name}")
+                    raise KeyError(f"Unknown tool: {tool_name}")
 
                 tool_func = self.tools[tool_name]
                 sig = inspect.signature(tool_func)
@@ -111,12 +118,12 @@ class ReActAgent:
                 tool_error_count += 1
 
             if tool_error_count >= 5:
-                return "工具执行连续失败 5 次，任务中止。"
+                return "Tool execution failed 5 times. Task aborted."
 
             print(f"\n\n[Observation] {observation}")
             messages.append({"role": "assistant", "content": f"<observation>{observation}</observation>"})
 
-        return "达到最大步骤限制，任务可能未完成（疑似循环或格式不稳定）。"
+        return "Reached max steps. Task may be incomplete (loop/format instability)."
 
     def get_tool_list(self) -> str:
         tool_descriptions = []
@@ -144,11 +151,21 @@ class ReActAgent:
         load_dotenv()
         api_key = os.getenv("DASHSCOPE_API_KEY")
         if not api_key:
-            raise ValueError("未找到 DASHSCOPE_API_KEY 环境变量，请在 .env 文件中配置。")
+            raise ValueError("Missing DASHSCOPE_API_KEY. Please configure it in .env.")
         return api_key
 
+    @staticmethod
+    def get_base_url() -> str:
+        load_dotenv()
+        return os.getenv("DASHSCOPE_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1")
+
+    @staticmethod
+    def get_model_name() -> str:
+        load_dotenv()
+        return os.getenv("DASHSCOPE_MODEL", "qwen-max")
+
     def call_model(self, messages):
-        print("\n\n正在请求模型，请稍等...")
+        print("\n\nRequesting model, please wait...")
         response = self.client.chat.completions.create(
             model=self.model,
             messages=messages,
@@ -159,7 +176,7 @@ class ReActAgent:
 
     def parse_action(self, code_str: str) -> Tuple[str, List[Any], Dict[str, Any]]:
         """
-        支持：
+        Supports:
           - tool("a", 1, True)
           - tool(arg1="a", n=1)
           - tool("a", n=1)
@@ -173,13 +190,13 @@ class ReActAgent:
                 tree = ast.parse(call_expr, mode="eval")
         except SyntaxError as e:
             raise ValueError(
-                f"action 不是合法函数调用，可能是引号/括号不完整（{e.msg}，line {e.lineno}, col {e.offset}）。"
+                f"Action is not a valid call expression ({e.msg}, line {e.lineno}, col {e.offset})."
             ) from e
 
         if not isinstance(tree.body, ast.Call):
-            raise ValueError("action 必须是函数调用表达式，例如 write_to_file(\"a.txt\", \"内容\")。")
+            raise ValueError('Action must be a function call, e.g. write_to_file("a.txt", "content")')
         if not isinstance(tree.body.func, ast.Name):
-            raise ValueError("action 仅支持直接调用工具函数名，不支持属性调用。")
+            raise ValueError("Only direct tool function names are supported (no attribute calls).")
 
         func_name = tree.body.func.id
         args = [self._parse_ast_arg(a, call_expr) for a in tree.body.args]
@@ -187,7 +204,7 @@ class ReActAgent:
 
         for kw in tree.body.keywords:
             if kw.arg is None:
-                raise ValueError("暂不支持 **kwargs 形式，请改为显式参数。")
+                raise ValueError("**kwargs is not supported. Please pass explicit keyword args.")
             kwargs[kw.arg] = self._parse_ast_arg(kw.value, call_expr)
 
         return func_name, args, kwargs
@@ -196,7 +213,7 @@ class ReActAgent:
     def _extract_first_call(code_str: str) -> str:
         match = re.search(r"[A-Za-z_]\w*\s*\(", code_str)
         if not match:
-            raise ValueError(f"未识别到函数调用：{code_str[:200]}")
+            raise ValueError(f"No function call found: {code_str[:200]}")
 
         start = match.start()
         i = match.end() - 1
@@ -226,7 +243,7 @@ class ReActAgent:
                         return code_str[start : i + 1]
             i += 1
 
-        raise ValueError("未找到匹配的右括号，action 可能被截断。")
+        raise ValueError("No matching ')' found. The action may be truncated.")
 
     @staticmethod
     def _parse_ast_arg(node: ast.AST, src: str) -> Any:
@@ -249,9 +266,10 @@ class ReActAgent:
             return None
         if len(segment) < 2 or segment[0] not in ("'", '"') or segment[-1] != segment[0]:
             return None
+
         inner = segment[1:-1]
 
-        # Windows 绝对路径（如 D:\foo\bar）保留反斜杠原样，避免 \t/\n 被误转义。
+        # Keep Windows absolute paths raw (e.g. D:\foo\bar), so \t/\n are not misread.
         if re.match(r"^[A-Za-z]:\\", inner):
             return inner
 
@@ -263,21 +281,21 @@ class ReActAgent:
     @staticmethod
     def _format_tool_error(tool_name: str, err: Exception, args: List[Any], kwargs: Dict[str, Any]) -> str:
         err_text = str(err)
-        lines = [f"工具执行错误：{err_text}"]
+        lines = [f"Tool execution error: {err_text}"]
 
         if tool_name == "write_files":
-            lines.append("write_files 期望参数格式：files={path: content} 或 write_files({...})。")
-            lines.append("示例：write_files({\"index.html\": \"...\", \"style.css\": \"...\"})")
+            lines.append("Expected: files={path: content} or write_files({...})")
+            lines.append('Example: write_files({"index.html": "...", "style.css": "..."})')
             if args:
-                lines.append(f"当前第一个参数类型：{type(args[0]).__name__}")
+                lines.append(f"First arg type: {type(args[0]).__name__}")
         elif tool_name == "write_to_file":
-            lines.append("write_to_file 期望参数格式：write_to_file(file_path, content)。")
-            lines.append("示例：write_to_file(\"index.html\", \"<html>...</html>\")")
+            lines.append("Expected: write_to_file(file_path, content)")
+            lines.append('Example: write_to_file("index.html", "<html>...</html>")')
         elif "unexpected keyword argument" in err_text:
-            lines.append("检测到参数名不匹配，请检查是否把内容误写成了 key=value 形式。")
+            lines.append("Parameter mismatch detected. Check if content was mistakenly passed as key=value.")
 
         if kwargs:
-            lines.append(f"当前 kwargs: {kwargs}")
+            lines.append(f"Current kwargs: {kwargs}")
         return "\n".join(lines)
 
     @staticmethod
@@ -287,9 +305,9 @@ class ReActAgent:
 
 
 def read_file(file_path, project_directory=None):
-    """用于读取文件内容。"""
+    """Read file content."""
     if not isinstance(file_path, str) or not file_path.strip():
-        raise ValueError("file_path 必须是非空字符串。")
+        raise ValueError("file_path must be a non-empty string.")
 
     normalized = os.path.normpath(file_path)
     if project_directory and not os.path.isabs(normalized):
@@ -300,9 +318,9 @@ def read_file(file_path, project_directory=None):
 
 
 def write_to_file(file_path, content, project_directory=None):
-    """将内容写入文件（默认写到 project_directory 下）。"""
+    """Write content to a file (under project_directory by default)."""
     if not isinstance(file_path, str) or not file_path.strip():
-        raise ValueError("file_path 必须是非空字符串。")
+        raise ValueError("file_path must be a non-empty string.")
 
     if project_directory:
         file_path = os.path.join(project_directory, file_path)
@@ -310,12 +328,12 @@ def write_to_file(file_path, content, project_directory=None):
     os.makedirs(os.path.dirname(file_path) or ".", exist_ok=True)
     with open(file_path, "w", encoding="utf-8") as f:
         f.write(str(content).replace("\\n", "\n"))
-    return f"写入成功: {file_path}"
+    return f"Write success: {file_path}"
 
 
 def write_files(files=None, project_directory=None, **kwargs):
     """
-    批量写入多个文件：
+    Batch-write files:
       - write_files({"a.txt":"...", "b.txt":"..."})
       - write_files(files={"a.txt":"...", "b.txt":"..."})
     """
@@ -323,12 +341,12 @@ def write_files(files=None, project_directory=None, **kwargs):
         files = kwargs["files"]
 
     if files is None:
-        raise ValueError("缺少 files 参数。请传入 dict：{path: content}。")
+        raise ValueError("Missing files parameter. Please pass a dict: {path: content}.")
 
     if isinstance(files, str):
         s = files.strip()
         if s.startswith("files="):
-            s = s[len("files="):].strip()
+            s = s[len("files=") :].strip()
 
         lb = s.find("{")
         rb = s.rfind("}")
@@ -340,34 +358,32 @@ def write_files(files=None, project_directory=None, **kwargs):
         try:
             files = ast.literal_eval(s)
         except Exception as e:
-            raise ValueError(
-                "files 参数不是合法 dict（或 dict 字符串），请检查引号和大括号是否完整。"
-            ) from e
+            raise ValueError("files is not a valid dict (or dict string). Check quotes and braces.") from e
 
     if not isinstance(files, dict):
-        raise ValueError(f"files 必须是 dict，当前类型为 {type(files).__name__}。")
+        raise ValueError(f"files must be a dict, got {type(files).__name__}.")
     if not files:
-        raise ValueError("files 不能为空 dict，请至少传入一个文件。")
+        raise ValueError("files cannot be an empty dict.")
 
     results = []
     for path, content in files.items():
         if not isinstance(path, str) or not path.strip():
-            raise ValueError(f"文件路径必须是非空字符串，当前 key={path!r}")
+            raise ValueError(f"File path must be a non-empty string, got key={path!r}")
 
         full_path = os.path.join(project_directory, path) if project_directory else path
         os.makedirs(os.path.dirname(full_path) or ".", exist_ok=True)
         with open(full_path, "w", encoding="utf-8") as f:
             f.write(str(content).replace("\\n", "\n"))
-        results.append(f"{full_path}: 写入成功")
+        results.append(f"{full_path}: write success")
     return "\n".join(results)
 
 
 def run_terminal_command(command):
-    """用于执行终端命令。"""
+    """Run a terminal command."""
     import subprocess
 
     run_result = subprocess.run(command, shell=True, capture_output=True, text=True)
-    return "执行成功" if run_result.returncode == 0 else (run_result.stderr or run_result.stdout)
+    return "Execution success" if run_result.returncode == 0 else (run_result.stderr or run_result.stdout)
 
 
 @click.command()
@@ -376,7 +392,7 @@ def main(project_directory):
     project_dir = os.path.abspath(project_directory)
 
     tools = [read_file, write_to_file, write_files, run_terminal_command]
-    agent = ReActAgent(tools=tools, model="qwen-max", project_directory=project_dir)
+    agent = ReActAgent(tools=tools, model=None, project_directory=project_dir)
 
     task = input("请输入任务：")
     final_answer = agent.run(task)
